@@ -111,30 +111,177 @@ async def make_audio(text):
 def run(cmd):
     subprocess.run(cmd, check=True)
 
+def is_retryable_gemini_error(error):
+    """Return True only for temporary Gemini/API HTTP status codes."""
+    retryable_statuses = {429, 500, 502, 503, 504}
+
+    # google-genai APIError exposes `code`; the fallbacks make this robust
+    # across transport/version-specific exception wrappers.
+    candidates = [
+        getattr(error, "code", None),
+        getattr(error, "status_code", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ]
+
+    for value in candidates:
+        if value is None:
+            continue
+        try:
+            if int(value) in retryable_statuses:
+                return True
+        except (TypeError, ValueError):
+            continue
+
+    return False
+
+
+def generate_story(client):
+    """Generate story JSON, retrying only temporary API failures."""
+    import time
+
+    max_attempts = 5
+    base_delay_seconds = 2
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = client.models.generate_content(
+                model=MODEL,
+                contents=PROMPT
+            )
+            break
+        except Exception as error:
+            if not is_retryable_gemini_error(error):
+                raise
+
+            if attempt == max_attempts:
+                raise RuntimeError(
+                    f"Gemini request failed after {max_attempts} attempts "
+                    f"with a temporary API error: {error}"
+                ) from error
+
+            delay = base_delay_seconds * (2 ** (attempt - 1))
+            print(
+                f"Gemini temporarily unavailable "
+                f"(HTTP {getattr(error, 'code', 'unknown')}). "
+                f"Retrying in {delay} seconds "
+                f"({attempt}/{max_attempts - 1} retries used)...",
+                flush=True
+            )
+            time.sleep(delay)
+
+    response_text = getattr(response, "text", None)
+    if not isinstance(response_text, str) or not response_text.strip():
+        raise RuntimeError(
+            "Gemini returned an empty response. Story generation stopped; "
+            "no video will be created."
+        )
+
+    story = get_json(response_text)
+
+    # Validate required content before narration, images, or video are produced.
+    required_fields = ("title", "description", "tags", "narration", "scenes")
+    missing_fields = [field for field in required_fields if field not in story]
+    if missing_fields:
+        raise ValueError(
+            "Gemini story JSON is missing required field(s): "
+            + ", ".join(missing_fields)
+        )
+
+    if not isinstance(story["title"], str) or not story["title"].strip():
+        raise ValueError("Gemini returned an empty or invalid story title.")
+    if not isinstance(story["description"], str) or not story["description"].strip():
+        raise ValueError("Gemini returned an empty or invalid description.")
+    if not isinstance(story["tags"], list):
+        raise ValueError("Gemini returned invalid tags; expected a JSON array.")
+    if not isinstance(story["narration"], str) or not story["narration"].strip():
+        raise ValueError("Gemini returned empty or invalid narration.")
+    if (
+        not isinstance(story["scenes"], list)
+        or len(story["scenes"]) != 5
+        or not all(isinstance(scene, str) and scene.strip() for scene in story["scenes"])
+    ):
+        raise ValueError(
+            "Gemini must return exactly 5 non-empty scene descriptions."
+        )
+
+    return story
+
+
 def main():
-    key=os.getenv('GEMINI_API_KEY')
-    if not key: raise RuntimeError('Missing GEMINI_API_KEY')
-    client=genai.Client(api_key=key)
-    response=client.models.generate_content(model=MODEL, contents=PROMPT)
-    story=get_json(response.text)
-    narration=story['narration'].strip()
-    if not 80 <= len(narration.split()) <= 190: raise ValueError('Narration length outside safe range')
-    (OUT/'story.json').write_text(json.dumps(story,ensure_ascii=False,indent=2),encoding='utf-8')
+    key = os.getenv('GEMINI_API_KEY')
+    if not key:
+        raise RuntimeError('Missing GEMINI_API_KEY')
+
+    client = genai.Client(api_key=key)
+    story = generate_story(client)
+
+    narration = story['narration'].strip()
+    if not 80 <= len(narration.split()) <= 190:
+        raise ValueError('Narration length outside safe range')
+
+    (OUT/'story.json').write_text(
+        json.dumps(story, ensure_ascii=False, indent=2),
+        encoding='utf-8'
+    )
     asyncio.run(make_audio(narration))
-    cards=[make_card(s,i,len(story['scenes'])) for i,s in enumerate(story['scenes'])]
+    cards = [
+        make_card(scene, index, len(story['scenes']))
+        for index, scene in enumerate(story['scenes'])
+    ]
+
     # Determine voice duration, then assign scene-card durations by word count.
-    probe=subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',str(OUT/'narration.mp3')],text=True).strip()
-    duration=float(probe); weights=[max(1,len(s.split())) for s in story['scenes']]; total=sum(weights)
-    concat=[]
-    for p,weight in zip(cards,weights):
-        concat += [f"file '{p.resolve()}'", f'duration {duration*weight/total:.3f}']
+    probe = subprocess.check_output(
+        [
+            'ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1',
+            str(OUT/'narration.mp3')
+        ],
+        text=True
+    ).strip()
+    duration = float(probe)
+    if duration <= 0:
+        raise RuntimeError('Narration audio has an invalid duration.')
+
+    weights = [max(1, len(scene.split())) for scene in story['scenes']]
+    total = sum(weights)
+    concat = []
+    for path, weight in zip(cards, weights):
+        concat += [
+            f"file '{path.resolve()}'",
+            f'duration {duration*weight/total:.3f}'
+        ]
     concat += [f"file '{cards[-1].resolve()}'"]
-    (OUT/'concat.txt').write_text('\n'.join(concat),encoding='utf-8')
-    run(['ffmpeg','-y','-f','concat','-safe','0','-i',str(OUT/'concat.txt'),'-i',str(OUT/'narration.mp3'),'-vf','scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,format=yuv420p','-r','30','-c:v','libx264','-preset','veryfast','-crf','23','-c:a','aac','-b:a','128k','-shortest','-movflags','+faststart',str(OUT/'video.mp4')])
+    (OUT/'concat.txt').write_text(
+        '\\n'.join(concat),
+        encoding='utf-8'
+    )
+
+    run([
+        'ffmpeg', '-y', '-f', 'concat', '-safe', '0',
+        '-i', str(OUT/'concat.txt'),
+        '-i', str(OUT/'narration.mp3'),
+        '-vf',
+        'scale=1080:1920:force_original_aspect_ratio=increase,'
+        'crop=1080:1920,format=yuv420p',
+        '-r', '30', '-c:v', 'libx264', '-preset', 'veryfast',
+        '-crf', '23', '-c:a', 'aac', '-b:a', '128k',
+        '-shortest', '-movflags', '+faststart',
+        str(OUT/'video.mp4')
+    ])
+
     # Upload metadata; no external assets or copyrighted footage are used.
-    tags=story.get('tags',[])[:8]
-    meta={'title':story['title'][:95], 'description':story['description']+'\n\n#Shorts #RobloxStories #TownRoleplay', 'tags':tags, 'categoryId':'20'}
-    (OUT/'metadata.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
-    print('Created',OUT/'video.mp4','with title:',meta['title'])
+    tags = story.get('tags', [])[:8]
+    meta = {
+        'title': story['title'][:95],
+        'description': story['description']
+            + '\\n\\n#Shorts #RobloxStories #TownRoleplay',
+        'tags': tags,
+        'categoryId': '20'
+    }
+    (OUT/'metadata.json').write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2),
+        encoding='utf-8'
+    )
+    print('Created', OUT/'video.mp4', 'with title:', meta['title'])
 
 if __name__=='__main__': main()
