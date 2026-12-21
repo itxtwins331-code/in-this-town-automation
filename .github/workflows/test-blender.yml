@@ -36,6 +36,9 @@ jobs:
       - name: Render animated character walk cycle
         run: |
           blender --background --python blender_engine/character_walk_test.py
+          test -d character_frames
+          test "$(find character_frames -maxdepth 1 -name 'frame_*.png' | wc -l)" -eq 48
+          ffmpeg -y -framerate 24 -i character_frames/frame_%04d.png -c:v libx264 -pix_fmt yuv420p character_walk_test.mp4
           test -s character_walk_test.mp4
           ls -lh character_walk_test.mp4
 
