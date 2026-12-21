@@ -9,7 +9,7 @@ permissions:
 jobs:
   blender-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout development branch
@@ -27,15 +27,23 @@ jobs:
           blender --version
           ldconfig -p | grep -E 'libEGL.so.1|libGL.so.1'
 
-      - name: Render 3D test scene
+      - name: Render basic 3D scene
         run: |
           blender --background --python blender_engine/test_render.py
           test -s blender_test.png
           ls -lh blender_test.png
 
-      - name: Save rendered image
+      - name: Render animated character walk cycle
+        run: |
+          blender --background --python blender_engine/character_walk_test.py
+          test -s character_walk_test.mp4
+          ls -lh character_walk_test.mp4
+
+      - name: Save rendered test outputs
         uses: actions/upload-artifact@v4
         with:
           name: in-this-town-3d-test
-          path: blender_test.png
+          path: |
+            blender_test.png
+            character_walk_test.mp4
           if-no-files-found: error
